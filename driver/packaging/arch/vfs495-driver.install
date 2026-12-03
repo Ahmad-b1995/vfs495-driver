@@ -1,0 +1,31 @@
+_restart() {
+	systemctl daemon-reload 2>/dev/null || true
+	systemctl try-restart fprintd.service 2>/dev/null || true
+}
+
+post_install() {
+	# left by a manual install (driver/tools/install-driver.sh)
+	rm -f /etc/systemd/system/fprintd.service.d/vfs495-driver.conf
+	rmdir --ignore-fail-on-non-empty /etc/systemd/system/fprintd.service.d 2>/dev/null || true
+	_restart
+	vfs495-check --quiet || echo "*** vfs495-driver: libfprint does not load the driver; see vfs495-check ***" >&2
+	cat <<'EOF'
+==> vfs495-driver: enroll with  fprintd-enroll  (swipe slowly, the full length of the sensor).
+==> Fingerprint login is not switched on: add pam_fprintd to the PAM services you want
+==> (see the README's Arch section). Keep libfprint-tod installed; the stock libfprint or
+==> libfprint-git cannot load the driver.
+EOF
+}
+
+post_upgrade() {
+	_restart
+	vfs495-check --quiet || echo "*** vfs495-driver: libfprint does not load the driver; see vfs495-check ***" >&2
+}
+
+post_remove() {
+	_restart
+	# the beta diagnostics (vfs495-diag) are fingerprint scans
+	if [ -d /var/lib/vfs495-driver ]; then
+		echo "==> /var/lib/vfs495-driver is kept (beta diagnostics); remove it with: sudo rm -rf /var/lib/vfs495-driver"
+	fi
+}

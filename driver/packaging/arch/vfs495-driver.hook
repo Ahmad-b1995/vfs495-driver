@@ -1,0 +1,13 @@
+# vfs495-driver: after libfprint is installed, upgraded or replaced, check that it still loads
+# the driver (the Debian package does this with dpkg file triggers).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/libfprint-2.so.2*
+Target = usr/lib/libfprint-2-tod.so.1*
+
+[Action]
+Description = Checking that libfprint loads the VFS495 driver...
+When = PostTransaction
+Exec = /usr/bin/vfs495-check --quiet

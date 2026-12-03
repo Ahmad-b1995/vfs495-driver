@@ -55,6 +55,35 @@ What the package changes on your system:
 If your reader behaves differently (a sensor with other firmware may need other patches),
 please open an issue with the output of `journalctl -b -u fprintd` and `lsusb -v -d 138a:003f`.
 
+### Arch Linux
+
+`driver/packaging/arch/` builds the same package with `makepkg`. It needs libfprint with TOD
+support, which on Arch is the AUR package `libfprint-tod` (it replaces `libfprint` or
+`libfprint-git`; fprintd keeps working). Tested on Omarchy (kernel 7.2, libfprint-tod
+1.95.2+tod1, fprintd 1.94.5).
+
+```bash
+yay -S libfprint-tod                       # or build it from the AUR by hand
+sudo pacman -S --needed base-devel git meson ninja curl python fprintd
+git clone https://github.com/Ahmad-b1995/vfs495-driver.git
+cd vfs495-driver/driver/packaging/arch
+makepkg -si                                # VFS495_HP_TAR=/path/to/sp84530.tar to skip the download
+fprintd-enroll
+```
+
+The package installs the same files as the `.deb` (driver, command data built on your machine,
+fprintd drop-in, resume unit, `vfs495-check`, `vfs495-scores`, `vfs495-diag`) and replaces the
+dpkg triggers with a pacman hook that runs `vfs495-check` whenever libfprint is installed or
+upgraded. Like the `.deb`, it holds data derived from HP's download: do not redistribute it.
+
+It does not touch PAM. To log in or `sudo` with a fingerprint, add
+`auth sufficient pam_fprintd.so` at the top of the PAM services you want (for example
+`/etc/pam.d/sudo`, or `/etc/pam.d/system-local-login` for local logins); your password keeps
+working after it. On Omarchy, use its own PAM and lock-screen setup but not
+`omarchy setup security fingerprint` as a whole: that command installs `libfprint-git` in
+place of `libfprint-tod`, and `libfprint-git` cannot load TOD drivers. Removing is
+`sudo pacman -R vfs495-driver`.
+
 ## License
 
 LGPL-2.1-or-later, like libfprint (`LICENSE`). See `NOTICE` for the MIT-licensed upstream work.

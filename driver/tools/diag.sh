@@ -81,9 +81,12 @@ bundle)
 	{
 		echo "bundle: $(date -Is)"
 		uname -a
-		dpkg-query -W -f='${Package} ${Version}\n' vfs495-driver fprintd libfprint-2-2 libfprint-2-tod1 libpam-fprintd 2>/dev/null
-		sha256sum /usr/lib/vfs495-driver/commands.bin 2>/dev/null
-		grep -h pam_fprintd /etc/pam.d/common-auth 2>/dev/null
+		# each distribution has only some of these; set -e must not end the bundle here
+		dpkg-query -W -f='${Package} ${Version}\n' vfs495-driver fprintd libfprint-2-2 libfprint-2-tod1 libpam-fprintd 2>/dev/null || true
+		pacman -Q vfs495-driver fprintd libfprint-tod 2>/dev/null || true
+		sha256sum /usr/lib/vfs495-driver/commands.bin 2>/dev/null || true
+		grep -h pam_fprintd /etc/pam.d/common-auth 2>/dev/null || true
+		grep -H pam_fprintd /etc/pam.d/system-auth /etc/pam.d/sudo /etc/pam.d/polkit-1 2>/dev/null || true
 	} >"$tmp/$name/versions.txt"
 	tar -C "$tmp" -czf "$out/$name.tar.gz" "$name"
 	chmod 0600 "$out/$name.tar.gz"
