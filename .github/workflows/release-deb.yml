@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-deb:
@@ -78,14 +78,16 @@ jobs:
           sha256sum *.deb > SHA256SUMS
           cat SHA256SUMS
 
-      # The .deb is HP-derived and must not be redistributed. This artifact
-      # is accessible through the repository's Actions permissions and expires.
-      - name: Upload maintainer-only workflow artifact
-        uses: actions/upload-artifact@v4
+      # Publish the package and checksum as assets on the GitHub Release.
+      # Only tag-triggered runs publish; workflow_dispatch remains build-only.
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
-          name: vfs495-driver-${{ steps.package.outputs.version }}-amd64
-          path: |
+          name: vfs495-driver ${{ steps.package.outputs.version }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
             build/deb/*.deb
             build/deb/SHA256SUMS
-          if-no-files-found: error
-          retention-days: 3
+          fail_on_unmatched_files: true
