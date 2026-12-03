@@ -1,0 +1,118 @@
+# Arch Linux package for vfs495-driver, built from this checkout (the Arch counterpart of
+# driver/packaging/build-deb.sh):
+#
+#   cd driver/packaging/arch && makepkg -si
+#
+# Needs a libfprint with TOD support: the AUR package libfprint-tod (it provides and replaces
+# libfprint). The sensor's command data is built from HP's own driver download (SoftPaq
+# sp84530, fetched from HP and checksum-verified, or taken from $VFS495_HP_TAR) with
+# driver/recipe/. The package therefore contains data derived from HP's software: build it
+# yourself, do not redistribute it.
+#
+# Unlike the Debian package it leaves PAM alone: Arch has no pam-auth-update, and desktops
+# differ (see the README's Arch section).
+
+pkgname=vfs495-driver
+pkgver=0.6.0
+pkgrel=1
+pkgdesc="Native libfprint driver for the Validity VFS495 fingerprint reader (138a:003f)"
+arch=('x86_64')
+url="https://github.com/Ahmad-b1995/vfs495-driver"
+license=('LGPL-2.1-or-later')
+depends=('libfprint-tod' 'fprintd' 'glib2' 'libgusb' 'openssl' 'python')
+makedepends=('meson' 'ninja' 'pkgconf' 'curl')
+install=vfs495-driver.install
+source=()
+
+# the checkout this PKGBUILD lives in
+_root="$(cd "$startdir/../../.." && pwd)"
+
+pkgver() {
+	sed -n "s/^ *version: '\([^']*\)'.*/\1/p" "$_root/driver/meson.build" | head -n1
+}
+
+prepare() {
+	# HP's driver download: $VFS495_HP_TAR, an earlier download, or a fresh one from HP
+	# (build-commands.py checks its MD5 and the extracted files' SHA-256 either way)
+	_hp_tar="${VFS495_HP_TAR:-}"
+	for c in "$_root/captures/hp/sp84530.tar" "$_root/build/hp/sp84530.tar"; do
+		[ -n "$_hp_tar" ] || { [ -f "$c" ] && _hp_tar="$c"; }
+	done
+	if [ -z "$_hp_tar" ]; then
+		_hp_tar="$_root/build/hp/sp84530.tar"
+		mkdir -p "$_root/build/hp"
+		local url
+		url="$(python3 -I -c "import sys; sys.path.insert(0, '$_root/driver/recipe'); import hp_package; print(hp_package.SOFTPAQ_URL)")"
+		echo "downloading HP's driver package (about 3 MB) from $url" >&2
+		curl -fsSL -o "$_hp_tar.part" "$url" && mv "$_hp_tar.part" "$_hp_tar"
+	fi
+	ln -sf "$_hp_tar" "$srcdir/sp84530.tar"
+}
+
+build() {
+	# a clean release build for generic x86-64 (no -march=native)
+	rm -rf "$srcdir/build"
+	meson setup "$srcdir/build" "$_root/driver" -Dnative=false -Dbuildtype=release
+	ninja -C "$srcdir/build"
+	python3 "$_root/driver/recipe/build-commands.py" "$srcdir/sp84530.tar" "$srcdir/commands.bin" >/dev/null
+}
+
+check() {
+	meson test -C "$srcdir/build" --print-errorlogs
+}
+
+package() {
+	local pkg="$_root/driver/packaging" tools="$_root/driver/tools"
+	local tod_dir fprintd unit=vfs495-driver-resume.service
+	tod_dir="$(pkg-config --variable=tod_driversdir libfprint-2-tod-1)"
+
+	install -Dm0644 "$srcdir/build/libfprint-tod-vfs495.so" "$pkgdir$tod_dir/libfprint-tod-vfs495.so"
+	install -Dm0644 "$srcdir/commands.bin" "$pkgdir/usr/lib/vfs495-driver/commands.bin"
+
+	# fprintd's drop-in: logging for vfs495-scores, and fprintd kept running instead of
+	# exiting after 30 s idle, so unlocking does not wait for it to start
+	fprintd="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' /usr/lib/systemd/system/fprintd.service | head -n1)"
+	[ -x "$fprintd" ] || { echo "cannot find fprintd's program in its systemd unit" >&2; return 1; }
+	install -d "$pkgdir/usr/lib/systemd/system/fprintd.service.d"
+	{ cat "$pkg/fprintd-vfs495-driver.conf"; printf 'ExecStart=\nExecStart=%s --no-timeout\n' "$fprintd"; } \
+		>"$pkgdir/usr/lib/systemd/system/fprintd.service.d/vfs495-driver.conf"
+	chmod 0644 "$pkgdir/usr/lib/systemd/system/fprintd.service.d/vfs495-driver.conf"
+
+	# tools; those that say how to rebuild the driver name this checkout and makepkg
+	install -Dm0755 "$tools/scores.sh" "$pkgdir/usr/bin/vfs495-scores"
+	sed -e "s|@SOURCE_DIR@|$_root|g" \
+		-e "s|cd $_root \&\& sudo driver/tools/install-driver.sh|cd $_root/driver/packaging/arch \&\& makepkg -si|" \
+		"$tools/check.py" >"$pkgdir/usr/bin/vfs495-check"
+	sed -e "s|@SOURCE_DIR@|$_root|g" "$tools/diag.sh" >"$pkgdir/usr/bin/vfs495-diag"
+	chmod 0755 "$pkgdir/usr/bin/vfs495-check" "$pkgdir/usr/bin/vfs495-diag"
+
+	install -Dm0644 "$pkg/tmpfiles.conf" "$pkgdir/usr/lib/tmpfiles.d/vfs495-driver.conf"
+
+	# fprintd restarted after resume, enabled statically for every sleep target
+	install -Dm0644 "$pkg/resume.service" "$pkgdir/usr/lib/systemd/system/$unit"
+	for t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
+		install -d "$pkgdir/usr/lib/systemd/system/$t.target.wants"
+		ln -s "../$unit" "$pkgdir/usr/lib/systemd/system/$t.target.wants/$unit"
+	done
+
+	# vfs495-check after every change to libfprint (the Debian package's dpkg file triggers)
+	install -Dm0644 "$startdir/vfs495-driver.hook" "$pkgdir/usr/share/libalpm/hooks/vfs495-driver.hook"
+
+	install -d "$pkgdir/usr/share/doc/vfs495-driver"
+	cat >"$pkgdir/usr/share/doc/vfs495-driver/README" <<EOF
+vfs495-driver $pkgver: native libfprint driver for the Validity VFS495 fingerprint reader
+(138a:003f), built from $(git -C "$_root" describe --always --dirty 2>/dev/null || echo "an unknown revision").
+
+Enroll:   fprintd-enroll -f right-index-finger
+Test:     fprintd-verify
+Scores:   vfs495-scores ["7 days ago"]
+Check:    vfs495-check        (runs by itself after every libfprint upgrade)
+Beta:     sudo vfs495-diag on|off|status|bundle   (records every swipe; off by default)
+
+/usr/lib/vfs495-driver/commands.bin was built from HP's driver download (SoftPaq sp84530)
+on this machine. It is derived from HP's software: do not redistribute this package.
+EOF
+	install -Dm0644 "$_root/README.md" "$pkgdir/usr/share/doc/vfs495-driver/project-README.md"
+	install -Dm0644 "$_root/LICENSE" "$pkgdir/usr/share/licenses/vfs495-driver/LICENSE"
+	install -Dm0644 "$_root/NOTICE" "$pkgdir/usr/share/licenses/vfs495-driver/NOTICE"
+}
