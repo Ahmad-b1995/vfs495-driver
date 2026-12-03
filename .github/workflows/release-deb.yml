@@ -30,7 +30,7 @@ jobs:
             build-essential meson ninja-build pkg-config curl python3 \
             dpkg-dev binutils file \
             libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev \
-            libpam0g-dev libsystemd-dev
+            fprintd libpam-fprintd
 
       - name: Check tag matches Meson project version
         if: startsWith(github.ref, 'refs/tags/')
@@ -70,7 +70,6 @@ jobs:
           dpkg-deb --field "$deb" Architecture | grep -Fx amd64
 
           echo "deb=$deb" >> "$GITHUB_OUTPUT"
-          echo "filename=$(basename "$deb")" >> "$GITHUB_OUTPUT"
           echo "version=$(dpkg-deb --field "$deb" Version)" >> "$GITHUB_OUTPUT"
 
       - name: Generate SHA-256 checksum
