@@ -1,0 +1,92 @@
+# Build and validate the Debian package when a version tag is pushed.
+#
+# IMPORTANT: build-deb.sh embeds command data derived from HP SoftPaq sp84530.
+# The repository explicitly prohibits redistribution of the resulting .deb.
+# Keep it as a short-lived Actions artifact for the maintainer; do not attach it
+# to a public GitHub Release.
+name: Debian package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    name: Build Debian package (amd64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config curl python3 \
+            dpkg-dev binutils file \
+            libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev \
+            libpam0g-dev libsystemd-dev
+
+      - name: Check tag matches Meson project version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(meson introspect --projectinfo driver | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          echo "Tag version: $tag"
+          echo "Project version: $version"
+          test "$tag" = "$version" || {
+            echo "::error::Tag v$tag does not match driver/meson.build version $version"
+            exit 1
+          }
+
+      - name: Build package
+        run: |
+          set -euo pipefail
+          driver/packaging/build-deb.sh
+
+      - name: Validate Debian package
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(build/deb/vfs495-driver_*_amd64.deb)
+          test "${#packages[@]}" -eq 1 || {
+            echo "::error::Expected exactly one amd64 .deb; found ${#packages[@]}"
+            exit 1
+          }
+
+          deb="${packages[0]}"
+          dpkg-deb --info "$deb"
+          dpkg-deb --contents "$deb" >/dev/null
+          dpkg-deb --field "$deb" Package | grep -Fx vfs495-driver
+          dpkg-deb --field "$deb" Architecture | grep -Fx amd64
+
+          echo "deb=$deb" >> "$GITHUB_OUTPUT"
+          echo "filename=$(basename "$deb")" >> "$GITHUB_OUTPUT"
+          echo "version=$(dpkg-deb --field "$deb" Version)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate SHA-256 checksum
+        run: |
+          cd build/deb
+          sha256sum *.deb > SHA256SUMS
+          cat SHA256SUMS
+
+      # The .deb is HP-derived and must not be redistributed. This artifact
+      # is accessible through the repository's Actions permissions and expires.
+      - name: Upload maintainer-only workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vfs495-driver-${{ steps.package.outputs.version }}-amd64
+          path: |
+            build/deb/*.deb
+            build/deb/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
