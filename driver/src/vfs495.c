@@ -31,6 +31,9 @@
 #define SUSPEND_DEADLINE_MS 3000  /* logind sleeps anyway after 5 s (InhibitDelayMaxSec) */
 #define RESUME_SETTLE_MS  1500    /* the bus may still be reinitialising right after resume */
 #define RECOVER_TRIES     4       /* silent reset-and-setup attempts, 0.25 s to 2 s apart */
+/* A stream still running this long after its swipe was reported, while libfprint waits for
+ * the next finger (enrollment) or to stop, is cut off with a port reset (see CAP_COLLECT) */
+#define DRAIN_RESET_MS    500
 
 /* a debug message that also goes to the beta diagnostics (vfs495-diag.h), when they are on */
 #define note(self, ...) \
@@ -93,6 +96,8 @@ struct _FpiDeviceVfs495
   GSource        *suspend_timer;   /* suspend deadline */
   GSource        *restart_timer;   /* delayed start_capture (after resume, between recoveries) */
   gint64          resume_time;
+  gboolean        reset_stop;      /* the stream was cut off: no abort, reset the port next */
+  gint64          delivered_time;  /* when the early result went to libfprint */
   gint64          arm_time;
   gint64          finger_time;
   guint8          image_key[32];
@@ -856,6 +861,7 @@ process_done (GObject *source, GAsyncResult *result, gpointer user_data)
               fpi_image_device_image_captured (dev, img);
             }
           self->early_delivered = TRUE;
+          self->delivered_time = g_get_monotonic_time ();
           /* the finger has left: libfprint may now match, finish or ask for the next swipe, while
            * the capture machine drains the rest of the stream */
           if (self->finger_reported)
@@ -1118,11 +1124,31 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
        * pauses. The swipe has ended when the endpoint stays quiet (see VFS495_SWIPE_QUIET_MS). */
       if (self->read_error ||
           now - self->last_data >= (gint64) 1000 * (self->stream->len < VFS495_SWIPE_START_BYTES ?
-                                                    VFS495_SWIPE_QUIET_START_MS : VFS495_SWIPE_QUIET_MS) ||
-          now - self->finger_time >= (gint64) VFS495_SWIPE_LIMIT_MS * 1000)
-        fpi_ssm_next_state (ssm);
+                                                    VFS495_SWIPE_QUIET_START_MS : VFS495_SWIPE_QUIET_MS))
+        {
+          fpi_ssm_next_state (ssm);
+        }
+      /* The stream does not stop. During enrollment the next swipe arrives while the last one's
+       * tail still streams, and only makes the stream longer, so waiting for quiet took up to
+       * VFS495_SWIPE_LIMIT_MS per swipe (and that swipe was lost). No command may be sent while
+       * the sensor streams (finding 15: the abort would make it reset itself and re-enumerate),
+       * but a port reset stops it in 0.24 s, and setup takes another 0.2 s. So once the swipe
+       * went to libfprint and it waits for the next finger or to stop, or at the swipe limit,
+       * stop reading and reset the port instead of sending the abort. */
+      else if (now - self->finger_time >= (gint64) VFS495_SWIPE_LIMIT_MS * 1000 ||
+               (self->early_delivered && (self->awaiting || self->deactivating) &&
+                now - self->delivered_time >= (gint64) DRAIN_RESET_MS * 1000))
+        {
+          note (self, "stream still running %.0f ms after the finger (%u bytes): cutting it off with a port reset",
+                (now - self->finger_time) / 1000.0, self->stream->len);
+          self->stream_len = self->stream->len;
+          self->reset_stop = TRUE;
+          fpi_ssm_jump_to_state (ssm, CAP_STOP_READER);
+        }
       else
-        fpi_ssm_jump_to_state_delayed (ssm, CAP_COLLECT, COLLECT_TICK_MS);
+        {
+          fpi_ssm_jump_to_state_delayed (ssm, CAP_COLLECT, COLLECT_TICK_MS);
+        }
       break;
 
     case CAP_ABORT:
@@ -1137,10 +1163,11 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case CAP_STOP_READER:
-      note (self, "abort: status %02x%02x; stream %u bytes in %.0f ms, %u after the abort",
-            self->reply->len > 1 ? self->reply->data[1] : 0, self->reply->len > 0 ? self->reply->data[0] : 0,
-            self->stream_len, self->first_data ? (self->last_data - self->first_data) / 1000.0 : 0.0,
-            self->stream->len - self->stream_len);
+      if (!self->reset_stop)
+        note (self, "abort: status %02x%02x; stream %u bytes in %.0f ms, %u after the abort",
+              self->reply->len > 1 ? self->reply->data[1] : 0, self->reply->len > 0 ? self->reply->data[0] : 0,
+              self->stream_len, self->first_data ? (self->last_data - self->first_data) / 1000.0 : 0.0,
+              self->stream->len - self->stream_len);
       g_cancellable_cancel (self->read_cancel);
       if (self->pending == 0)
         {
@@ -1231,6 +1258,13 @@ capture_done (FpiSsm *ssm, FpDevice *dev, GError *error)
   self->capture_ssm = NULL;
   self->stale = FALSE;
   reader_abandon (self);
+  if (self->reset_stop)
+    {
+      /* the sensor may still stream: set it up again from a port reset */
+      self->reset_stop = FALSE;
+      self->session_open = FALSE;
+      self->force_reset = TRUE;
+    }
   self->finger_reported = FALSE;
   self->early_delivered = FALSE;
   self->process_waiting = FALSE;

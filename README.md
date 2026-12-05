@@ -285,6 +285,15 @@ Verified on an HP ZBook 17 G3, Ubuntu 25.10, sensor firmware 04.60.00.0104 Falco
       happened after a resume. A failed port reset is now reported as "device removed", and a
       udev rule restarts fprintd whenever the reader appears (`vfs495-driver-replug.service`).
     To see which one happened: `journalctl -b -u fprintd | grep -E "vfs495|capture failed|gone|suspend"`.
+31. **Enrollment waited up to 10 s per swipe (0.7.2).** The swipe went to libfprint early
+    (finding 29), but the sensor could only be armed again once its stream went quiet. During
+    enrollment the next swipe came while the last one's tail still streamed and only made the
+    stream longer, so the loop ran into its 10 s swipe limit, and that swipe was lost. At the
+    limit it then sent the abort into a running stream, which makes the sensor re-enumerate
+    (finding 15). Now a stream still running 0.5 s after its swipe was reported, while
+    libfprint waits for the next finger or to stop, or past the swipe limit (now 4 s), is cut
+    off with a port reset (0.24 s) and a fresh setup instead: no abort is sent into it. The log
+    line is `stream still running … cutting it off with a port reset`.
 
 ## Image quality (Phase 2, in progress)
 
