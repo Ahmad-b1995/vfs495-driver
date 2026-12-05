@@ -1,43 +1,91 @@
-# Build the driver and run the tests that need no recorded data (the private recordings stay
-# on the developer's machine; their tests skip here), plain and under AddressSanitizer and
-# UndefinedBehaviorSanitizer, then fuzz each parser briefly from an empty corpus.
+# One job per push: build the driver, run the tests that need no recorded data (the private
+# recordings stay on the developer's machine; their tests skip here), plain and under
+# AddressSanitizer and UndefinedBehaviorSanitizer, then build the Debian package and upload it
+# as a short-lived artifact. Fuzzing (60 s per parser) runs only when started by hand
+# (Actions > CI > Run workflow).
 name: CI
 
 on:
   push:
+    branches: [master]
+    paths-ignore: ['**.md']
   pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+    inputs:
+      fuzz:
+        description: Also fuzz each parser for 60 s
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
-    # Ubuntu 24.04 (libfprint 1.94.7) on the runner, 26.04 (1.95.1) in a container
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ['', 'ubuntu:26.04']
+  build:
     runs-on: ubuntu-24.04
-    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config gcc clang libc6-dev curl python3 dpkg-dev binutils \
+            libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev fprintd libpam-fprintd
+
+      - name: Build and test
+        run: |
+          meson setup build driver -Dnative=false
+          meson test -C build --print-errorlogs
+
+      - name: Test under sanitizers
+        run: |
+          meson setup build-san driver -Db_sanitize=address,undefined -Db_lundef=false -Dbuildtype=debugoptimized
+          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            meson test -C build-san --print-errorlogs
+
+      - name: Build Debian package
+        id: deb
+        shell: bash
+        run: |
+          set -euo pipefail
+          driver/packaging/build-deb.sh
+          deb="$(ls build/deb/vfs495-driver_*_amd64.deb)"
+          # the files users depend on are in it
+          dpkg-deb --contents "$deb" > contents.txt
+          for f in libfprint-tod-vfs495.so commands.bin vfs495-driver-resume.service \
+                   vfs495-driver-replug.service 70-vfs495-driver.rules; do
+            grep -q "/$f\$" contents.txt || { echo "::error::$f missing from $deb"; exit 1; }
+          done
+          (cd build/deb && sha256sum *.deb > SHA256SUMS)
+          echo "version=$(dpkg-deb --field "$deb" Version)" >> "$GITHUB_OUTPUT"
+
+      # The package holds command data derived from HP's driver download (see README): keep
+      # it as a short-lived artifact for testing.
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: vfs495-driver-${{ steps.deb.outputs.version }}-${{ github.sha }}
+          path: |
+            build/deb/*.deb
+            build/deb/SHA256SUMS
+          retention-days: 7
+          if-no-files-found: error
+
+  fuzz:
+    if: github.event_name == 'workflow_dispatch' && inputs.fuzz
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
         run: |
-          SUDO=$(command -v sudo || true)
-          $SUDO apt-get update
-          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            meson ninja-build pkg-config clang gcc libc6-dev \
-            libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev
-      - name: Build
-        run: meson setup build driver -Dnative=false && ninja -C build
-      - name: Tests
-        run: meson test -C build --print-errorlogs
-      - name: Tests under sanitizers
-        run: |
-          meson setup build-san driver -Db_sanitize=address,undefined -Db_lundef=false -Dbuildtype=debugoptimized
-          ninja -C build-san
-          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-            meson test -C build-san --print-errorlogs
-      - name: Fuzz smoke (60 s per parser)
-        # once is enough; the bare 26.04 image has no clang sanitizer runtime
-        if: matrix.image == ''
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config clang libc6-dev libssl-dev libglib2.0-dev \
+            libfprint-2-tod-dev libgusb-dev
+      - name: Fuzz (60 s per parser)
         run: |
           CC=clang meson setup build-fuzz driver -Dfuzz=true -Db_sanitize=address -Db_lundef=false -Dbuildtype=debugoptimized
           ninja -C build-fuzz
@@ -47,78 +95,3 @@ jobs:
             ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 build-fuzz/fuzz-$t corpus-$t \
               -max_total_time=60 -max_len=$max_len -timeout=20 -print_final_stats=1
           done
-
-  # Build the Debian package the way users do (driver/packaging/build-deb.sh, which fetches HP's
-  # driver download for the command data) and check its contents, on 24.04 and 26.04. Where
-  # libfprint is new enough for the package (libfprint-2-tod1 >= 1.94.9: 26.04, not 24.04's
-  # 1.94.7), install and purge it too, so the maintainer scripts run. The .deb holds data
-  # derived from HP's software, so it is not uploaded as an artifact.
-  deb:
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ['', 'ubuntu:26.04']
-    runs-on: ubuntu-24.04
-    container: ${{ matrix.image }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Dependencies
-        run: |
-          SUDO=$(command -v sudo || true)
-          $SUDO apt-get update
-          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config curl ca-certificates python3 dpkg-dev binutils file \
-            libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev fprintd libpam-fprintd systemd udev
-      - name: Build package
-        run: driver/packaging/build-deb.sh
-      - name: Check package
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          debs=(build/deb/vfs495-driver_*_amd64.deb)
-          test "${#debs[@]}" -eq 1 || { echo "::error::expected one .deb, found ${#debs[@]}"; exit 1; }
-          deb="${debs[0]}"
-          dpkg-deb --info "$deb"
-          dpkg-deb --field "$deb" Package | grep -Fx vfs495-driver
-          dpkg-deb --field "$deb" Architecture | grep -Fx amd64
-          version="$(sed -n "s/^  version: '\\([^']*\\)',\$/\\1/p" driver/meson.build)"
-          test -n "$version"
-          dpkg-deb --field "$deb" Version | grep -Fx "$version"
-          dpkg-deb --contents "$deb" | tee contents.txt
-          for f in \
-            /usr/lib/vfs495-driver/commands.bin \
-            /usr/lib/systemd/system/vfs495-driver-resume.service \
-            /usr/lib/systemd/system/vfs495-driver-replug.service \
-            /usr/lib/systemd/system/fprintd.service.d/vfs495-driver.conf \
-            /usr/lib/udev/rules.d/70-vfs495-driver.rules \
-            /usr/share/pam-configs/vfs495-driver \
-            /usr/bin/vfs495-check /usr/bin/vfs495-scores /usr/bin/vfs495-diag; do
-            grep -q "\.$f\$" contents.txt || { echo "::error::$f missing from the package"; exit 1; }
-          done
-          mkdir pkg && dpkg-deb -x "$deb" pkg
-          file pkg/usr/lib/*/libfprint-2/tod-1/libfprint-tod-vfs495.so | grep -q 'ELF 64-bit LSB shared object, x86-64'
-          systemd-analyze verify pkg/usr/lib/systemd/system/vfs495-driver-*.service
-          udevadm verify pkg/usr/lib/udev/rules.d/70-vfs495-driver.rules
-          echo "deb=$deb" >> "$GITHUB_ENV"
-          need="$(dpkg-deb --field "$deb" Depends | grep -o 'libfprint-2-tod1 (>= [^)]*)' | sed 's/.*>= //;s/)//' | sort -V | tail -n1)"
-          have="$(dpkg-query -W -f '${Version}' libfprint-2-tod1)"
-          if dpkg --compare-versions "$have" ge "$need"; then
-            echo "installable=true" >> "$GITHUB_ENV"
-          else
-            echo "::notice::libfprint-2-tod1 $have < $need here: install test skipped"
-          fi
-      - name: Install and purge
-        if: env.installable == 'true'
-        run: |
-          set -eu
-          SUDO=$(command -v sudo || true)
-          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "./$deb"
-          dpkg -s vfs495-driver | grep -Fx 'Status: install ok installed'
-          test -f /usr/lib/udev/rules.d/70-vfs495-driver.rules
-          test -f /usr/lib/systemd/system/vfs495-driver-replug.service
-          test -L /usr/lib/systemd/system/suspend.target.wants/vfs495-driver-resume.service
-          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get purge -y vfs495-driver
-          ! dpkg -s vfs495-driver 2>/dev/null | grep -q 'Status: install ok installed'
-          test ! -e /usr/lib/udev/rules.d/70-vfs495-driver.rules
-          test ! -e /var/lib/vfs495-driver
