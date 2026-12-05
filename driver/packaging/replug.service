@@ -1,0 +1,18 @@
+# vfs495-driver: restart fprintd when the reader re-enumerates outside a suspend.
+#
+# The sensor resets itself (USB disconnect and new address) when it gets a command while still
+# streaming or a patch load while already patched (README findings 15 and 16), and a flaky
+# port or cable does the same. A running fprintd keeps the old, dead handle: every attempt
+# fails ("port reset failed, sensor gone from the bus") until fprintd is restarted, which used
+# to happen only after a resume (vfs495-driver-resume.service). Started by the udev rule
+# (70-vfs495-driver.rules) whenever the reader appears. The pause lets the new device settle
+# and merges a burst of re-enumerations into one restart; ordered after the sleep targets for
+# the same reason as the resume unit (fprintd must be able to take its sleep inhibitor).
+[Unit]
+Description=Restart fprintd after the VFS495 reader re-enumerated (vfs495-driver)
+After=sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sleep 1
+ExecStart=/usr/bin/systemctl --no-block try-restart fprintd.service

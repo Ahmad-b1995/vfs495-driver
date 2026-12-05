@@ -26,6 +26,11 @@
 #define REARM_AFTER_MS    50000   /* HP arms for at most 60 s; re-arm before that */
 #define COLLECT_TICK_MS   10
 #define WAIT_TICK_MS      20      /* how often an armed sensor is checked for data */
+/* Recovery (see "Hang recovery" in README): */
+#define STOP_READER_MS    2000    /* cancelled data reads must have ended by then */
+#define SUSPEND_DEADLINE_MS 3000  /* logind sleeps anyway after 5 s (InhibitDelayMaxSec) */
+#define RESUME_SETTLE_MS  1500    /* the bus may still be reinitialising right after resume */
+#define RECOVER_TRIES     4       /* silent reset-and-setup attempts, 0.25 s to 2 s apart */
 
 /* a debug message that also goes to the beta diagnostics (vfs495-diag.h), when they are on */
 #define note(self, ...) \
@@ -80,7 +85,14 @@ struct _FpiDeviceVfs495
   gboolean        deactivating;
   gboolean        suspending;
   gboolean        rearm;           /* armed too long: abort and arm again */
-  gboolean        recovering;      /* one silent reset and setup after an error */
+  gboolean        recovering;      /* a silent reset and setup after an error */
+  guint           recover_count;   /* attempts since the last good capture */
+  gboolean        suspend_done;    /* fpi_device_suspend_complete was called */
+  gboolean        stale;           /* the running loop started before a suspend */
+  GSource        *stop_timer;      /* CAP_STOP_READER deadline */
+  GSource        *suspend_timer;   /* suspend deadline */
+  GSource        *restart_timer;   /* delayed start_capture (after resume, between recoveries) */
+  gint64          resume_time;
   gint64          arm_time;
   gint64          finger_time;
   guint8          image_key[32];
@@ -113,6 +125,7 @@ struct _FpiDeviceVfs495
 G_DEFINE_TYPE (FpiDeviceVfs495, fpi_device_vfs495, FP_TYPE_IMAGE_DEVICE)
 
 static void start_capture (FpiDeviceVfs495 *self);
+static void schedule_capture (FpiDeviceVfs495 *self, guint delay_ms);
 
 static const Vfs495Command *
 command (FpiDeviceVfs495 *self, guint i)
@@ -396,7 +409,13 @@ setup_handler (FpiSsm *ssm, FpDevice *dev)
           if (!g_usb_device_reset (usb, &error) ||
               !g_usb_device_claim_interface (usb, 0, G_USB_DEVICE_CLAIM_INTERFACE_NONE, &error))
             {
-              fpi_ssm_mark_failed (ssm, error);
+              /* the sensor re-enumerated (or left the bus): this handle can never work again,
+               * only a fresh one from fprintd can (vfs495-driver-replug.service) */
+              GError *gone = fpi_device_error_new_msg (FP_DEVICE_ERROR_REMOVED,
+                                                       "port reset failed, sensor gone from the bus: %s",
+                                                       error->message);
+              g_error_free (error);
+              fpi_ssm_mark_failed (ssm, gone);
               return;
             }
           self->claimed = TRUE;
@@ -507,6 +526,7 @@ setup_ssm (FpiDeviceVfs495 *self)
 typedef struct
 {
   gboolean done;
+  gboolean orphan; /* given up on by reader_abandon: its completion is ignored and frees it */
   gssize   len;    /* -1 if the read failed or was cancelled */
   guint8  *buf;
 } ReadSlot;
@@ -520,6 +540,13 @@ read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *er
   FpiDeviceVfs495 *self = FPI_DEVICE_VFS495 (dev);
   ReadSlot *slot = user_data;
 
+  if (slot->orphan)
+    {
+      /* a read of an earlier capture loop; it is no longer counted or queued */
+      g_clear_error (&error);
+      g_free (slot);
+      return;
+    }
   slot->done = TRUE;
   if (error)
     {
@@ -561,6 +588,7 @@ read_cb (FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_data, GError *er
   if (self->pending == 0 && self->reader_waiting)
     {
       self->reader_waiting = FALSE;
+      g_clear_pointer (&self->stop_timer, g_source_destroy);
       fpi_ssm_next_state (self->capture_ssm);
     }
 }
@@ -578,9 +606,56 @@ reader_submit (FpiDeviceVfs495 *self)
   fpi_usb_transfer_submit (transfer, 0, self->read_cancel, read_cb, slot);
 }
 
+/* Give up on every pending read: cancel them and detach them from the loop, so a read that
+ * completes later (or never) can neither touch the next loop's stream nor keep its pending
+ * count above zero. Before this, a capture that failed with reads in flight (the abort
+ * command timing out, say) dropped their cancellable without cancelling it; a late completion
+ * then resubmitted itself with no cancellable at all, and the next loop waited for ever in
+ * CAP_STOP_READER for a read that could not be cancelled: the reader stayed dead until
+ * fprintd or the machine was restarted. */
+static void
+reader_abandon (FpiDeviceVfs495 *self)
+{
+  if (self->read_cancel)
+    g_cancellable_cancel (self->read_cancel);
+  while (!g_queue_is_empty (&self->inflight))
+    {
+      ReadSlot *slot = g_queue_pop_head (&self->inflight);
+
+      if (slot->done)
+        {
+          g_free (slot->buf);
+          g_free (slot);
+        }
+      else
+        {
+          slot->orphan = TRUE;
+        }
+    }
+  self->pending = 0;
+  self->reader_waiting = FALSE;
+  g_clear_pointer (&self->stop_timer, g_source_destroy);
+}
+
+static void
+stop_reader_timeout (FpDevice *dev, gpointer user_data)
+{
+  FpiDeviceVfs495 *self = FPI_DEVICE_VFS495 (dev);
+
+  self->stop_timer = NULL;
+  if (!self->reader_waiting || !self->capture_ssm)
+    return;
+  note_warn (self, "%u data reads still pending %d ms after cancelling them: giving up on them",
+             self->pending, STOP_READER_MS);
+  reader_abandon (self);
+  fpi_ssm_mark_failed (self->capture_ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                                    "data reads did not stop"));
+}
+
 static void
 reader_start (FpiDeviceVfs495 *self)
 {
+  reader_abandon (self);
   g_clear_object (&self->read_cancel);
   g_clear_error (&self->read_error);
   g_clear_pointer (&self->stream, g_byte_array_unref);
@@ -916,6 +991,16 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
   gsize len;
   gint i;
 
+  /* a loop that was running when the machine slept: whatever it was doing is void, and the
+   * sensor's state is unknown; fail, so capture_done resets it and starts again */
+  if (self->stale && !self->suspending)
+    {
+      self->stale = FALSE;
+      fpi_ssm_mark_failed (ssm, fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
+                                                          "capture interrupted by a suspend"));
+      return;
+    }
+
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case CAP_SESSION:
@@ -1058,9 +1143,15 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
             self->stream->len - self->stream_len);
       g_cancellable_cancel (self->read_cancel);
       if (self->pending == 0)
-        fpi_ssm_next_state (ssm);
+        {
+          fpi_ssm_next_state (ssm);
+        }
       else
-        self->reader_waiting = TRUE;
+        {
+          self->reader_waiting = TRUE;
+          g_clear_pointer (&self->stop_timer, g_source_destroy);
+          self->stop_timer = fpi_device_add_timeout (dev, STOP_READER_MS, stop_reader_timeout, NULL, NULL);
+        }
       break;
 
     case CAP_PROCESS:
@@ -1091,6 +1182,43 @@ capture_handler (FpiSsm *ssm, FpDevice *dev)
     }
 }
 
+/* the sensor or its handle is gone: no reset through this handle can bring it back */
+static gboolean
+error_is_gone (const GError *error)
+{
+  return g_error_matches (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED) ||
+         g_error_matches (error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_NO_DEVICE);
+}
+
+static void
+complete_suspend (FpiDeviceVfs495 *self)
+{
+  g_clear_pointer (&self->suspend_timer, g_source_destroy);
+  if (self->suspend_done)
+    return;
+  self->suspend_done = TRUE;
+  fpi_device_suspend_complete (FP_DEVICE (self), NULL);
+}
+
+static void
+restart_timeout (FpDevice *dev, gpointer user_data)
+{
+  FpiDeviceVfs495 *self = FPI_DEVICE_VFS495 (dev);
+
+  self->restart_timer = NULL;
+  if (self->awaiting && !self->loop_running && !self->suspending && !self->deactivating)
+    start_capture (self);
+}
+
+/* start the capture loop after a pause; until then the loop counts as busy for libfprint's
+ * state changes (dev_change_state leaves it to the timer) */
+static void
+schedule_capture (FpiDeviceVfs495 *self, guint delay_ms)
+{
+  g_clear_pointer (&self->restart_timer, g_source_destroy);
+  self->restart_timer = fpi_device_add_timeout (FP_DEVICE (self), delay_ms, restart_timeout, NULL, NULL);
+}
+
 static void
 capture_done (FpiSsm *ssm, FpDevice *dev, GError *error)
 {
@@ -1101,6 +1229,8 @@ capture_done (FpiSsm *ssm, FpDevice *dev, GError *error)
 
   self->loop_running = FALSE;
   self->capture_ssm = NULL;
+  self->stale = FALSE;
+  reader_abandon (self);
   self->finger_reported = FALSE;
   self->early_delivered = FALSE;
   self->process_waiting = FALSE;
@@ -1127,17 +1257,29 @@ capture_done (FpiSsm *ssm, FpDevice *dev, GError *error)
         }
       else if (!self->deactivating && !self->suspending)
         {
-          if (!reported && !self->recovering)
+          gboolean gone = error_is_gone (error);
+
+          if (!reported && !gone && self->recover_count < RECOVER_TRIES)
             {
-              note_warn (self, "capture failed (%s); resetting the sensor and trying again", error->message);
+              guint delay = 250u << self->recover_count;
+              gint64 settle = RESUME_SETTLE_MS - (g_get_monotonic_time () - self->resume_time) / 1000;
+
+              if (self->resume_time && settle > (gint64) delay)
+                delay = (guint) settle;   /* not before the bus has settled after a resume */
+
+              self->recover_count++;
+              note_warn (self, "capture failed (%s); resetting the sensor and trying again in %u ms (%u/%d)",
+                         error->message, delay, self->recover_count, RECOVER_TRIES);
               self->recovering = TRUE;
               g_error_free (error);
-              start_capture (self);
+              schedule_capture (self, delay);
               return;
             }
-          if (!reported)
+          if (!reported || gone)
             {
-              note_warn (self, "capture failed again: %s", error->message);
+              note_warn (self, "capture failed%s: %s", gone ? ", sensor gone" : " again", error->message);
+              if (reported)
+                fpi_image_device_report_finger_status (img_dev, FALSE);
               fpi_image_device_session_error (img_dev, error);
               return;
             }
@@ -1153,6 +1295,7 @@ capture_done (FpiSsm *ssm, FpDevice *dev, GError *error)
   else if (reported || delivered)
     {
       self->recovering = FALSE;
+      self->recover_count = 0;
     }
 
   if (reported)
@@ -1162,7 +1305,7 @@ capture_done (FpiSsm *ssm, FpDevice *dev, GError *error)
     {
       /* the sensor loses power in suspend; set it up again after resume */
       self->session_open = FALSE;
-      fpi_device_suspend_complete (dev, NULL);
+      complete_suspend (self);
     }
   if (self->deactivating)
     {
@@ -1248,6 +1391,8 @@ close_done (FpiSsm *ssm, FpDevice *dev, GError *error)
       g_error_free (error);
     }
   self->session_open = FALSE;
+  g_clear_pointer (&self->restart_timer, g_source_destroy);
+  g_clear_pointer (&self->suspend_timer, g_source_destroy);
   vfs495_crypto_clear (&self->crypto);
   if (self->claimed)
     g_usb_device_release_interface (fpi_device_get_usb_device (dev), 0, 0, NULL);
@@ -1338,6 +1483,7 @@ dev_activate (FpImageDevice *dev)
 
   self->deactivating = FALSE;
   self->recovering = FALSE;
+  self->recover_count = 0;
   fpi_image_device_activate_complete (dev, NULL);
 }
 
@@ -1349,7 +1495,7 @@ dev_change_state (FpImageDevice *dev, FpiImageDeviceState state)
   if (state != FPI_IMAGE_DEVICE_STATE_AWAIT_FINGER_ON)
     return;
   self->awaiting = TRUE;
-  if (!self->loop_running && !self->suspending)
+  if (!self->loop_running && !self->suspending && !self->restart_timer)
     start_capture (self);
 }
 
@@ -1359,10 +1505,26 @@ dev_deactivate (FpImageDevice *dev)
   FpiDeviceVfs495 *self = FPI_DEVICE_VFS495 (dev);
 
   self->awaiting = FALSE;
+  g_clear_pointer (&self->restart_timer, g_source_destroy);
   if (self->loop_running)
     self->deactivating = TRUE;
   else
     fpi_image_device_deactivate_complete (dev, NULL);
+}
+
+static void
+suspend_deadline (FpDevice *dev, gpointer user_data)
+{
+  FpiDeviceVfs495 *self = FPI_DEVICE_VFS495 (dev);
+
+  self->suspend_timer = NULL;
+  if (!self->suspending || self->suspend_done || !self->loop_running)
+    return;
+  note_warn (self, "capture loop still busy %d ms into the suspend: suspending anyway", SUSPEND_DEADLINE_MS);
+  self->stale = TRUE;
+  self->session_open = FALSE;
+  self->force_reset = TRUE;
+  complete_suspend (self);
 }
 
 static void
@@ -1371,13 +1533,20 @@ dev_suspend (FpDevice *dev)
   FpiDeviceVfs495 *self = FPI_DEVICE_VFS495 (dev);
 
   self->suspending = TRUE;
+  self->suspend_done = FALSE;
+  g_clear_pointer (&self->restart_timer, g_source_destroy);
   note (self, "suspend%s", self->loop_running ? " while armed" : "");
   if (!self->loop_running)
     {
       self->session_open = FALSE;
-      fpi_device_suspend_complete (dev, NULL);
+      complete_suspend (self);
+      return;
     }
-  /* otherwise the capture loop stops at its next check and completes the suspend */
+  /* Otherwise the capture loop stops at its next check and completes the suspend. But a setup
+   * (up to 7 s) or a swipe (up to VFS495_SWIPE_LIMIT_MS) can outlast logind's 5 s, after which
+   * the machine sleeps mid-transfer anyway and fprintd's suspend never completes. So complete
+   * it in time ourselves; the loop is marked stale and fails after resume. */
+  self->suspend_timer = fpi_device_add_timeout (dev, SUSPEND_DEADLINE_MS, suspend_deadline, NULL, NULL);
 }
 
 static void
@@ -1387,9 +1556,17 @@ dev_resume (FpDevice *dev)
 
   self->suspending = FALSE;
   self->session_open = FALSE;
-  note (self, "resume");
-  if (self->awaiting && !self->loop_running)
-    start_capture (self);
+  /* the sensor may have kept power (and its patches) or lost it, and the controller may have
+   * been reinitialised: start from a port reset, after the bus has settled */
+  self->force_reset = TRUE;
+  self->recover_count = 0;
+  self->resume_time = g_get_monotonic_time ();
+  g_clear_pointer (&self->suspend_timer, g_source_destroy);
+  note (self, "resume%s", self->loop_running ? " (the loop from before the suspend is cut short)" : "");
+  if (self->loop_running)
+    self->stale = TRUE;
+  else if (self->awaiting)
+    schedule_capture (self, RESUME_SETTLE_MS);
   fpi_device_resume_complete (dev, NULL);
 }
 
@@ -1412,6 +1589,9 @@ fpi_device_vfs495_finalize (GObject *object)
   g_clear_pointer (&self->data, g_byte_array_unref);
   g_clear_pointer (&self->stream, g_byte_array_unref);
   g_clear_pointer (&self->decoder, vfs495_stream_decoder_free);
+  /* libfprint has destroyed the device's timeout sources by now */
+  self->stop_timer = self->suspend_timer = self->restart_timer = NULL;
+  reader_abandon (self);
   g_clear_object (&self->read_cancel);
   g_clear_error (&self->read_error);
   G_OBJECT_CLASS (fpi_device_vfs495_parent_class)->finalize (object);

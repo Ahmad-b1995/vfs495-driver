@@ -41,7 +41,8 @@ What the package changes on your system:
   back.
 - **fprintd keeps running** (`--no-timeout`) instead of exiting after 30 s idle, so the reader
   is ready sooner at the lock screen; a unit restarts fprintd after every resume
-  (`vfs495-driver-resume.service`).
+  (`vfs495-driver-resume.service`), and a udev rule restarts it whenever the reader
+  re-enumerates at other times (`vfs495-driver-replug.service`).
 - **fprintd logs** the matcher's scores and the driver's view of every swipe to the journal
   (`G_MESSAGES_DEBUG`), which `vfs495-scores` summarises. No images are logged.
 - **Checks after upgrades.** `vfs495-check` runs after every libfprint upgrade and warns if the
@@ -263,6 +264,27 @@ Verified on an HP ZBook 17 G3, Ubuntu 25.10, sensor firmware 04.60.00.0104 Falco
     slow swipe, which keeps a longer tail), and about 2,500 with a 3,000-line tail. When the sensor's
     levels do not separate (a finger never clearly seen, a tail too short), nothing is
     reported early and the whole stream is processed as before.
+30. **Hang recovery (0.7.1).** The reader sometimes stopped responding after a suspend, or at
+    random, until a reboot. Four causes, each now handled:
+    - *Orphaned data reads.* A capture that failed with data reads in flight (the abort
+      command timing out, the sensor resetting itself) dropped their cancellable without
+      cancelling it and kept their count. A late completion resubmitted itself with no
+      cancellable, and the next capture waited for ever for it to stop: the loop never ended,
+      so no swipe was seen and no suspend completed. The driver now cancels and detaches every
+      pending read when a loop ends (`reader_abandon`), and gives cancelled reads 2 s to end.
+    - *Suspend outlasting logind.* A setup (up to 7 s) or a swipe (up to 10 s) can run past
+      logind's 5 s sleep delay, so the machine slept mid-transfer with fprintd's suspend still
+      pending. The driver completes the suspend within 3 s; a loop still running is cut short
+      after resume.
+    - *Too-quick, too-few retries after resume.* Resume started the capture at once, often
+      while the controller was still reinitialising, and one silent retry was all a failure
+      got. Now every resume starts from a port reset 1.5 s later, and a failed capture is
+      retried up to four times (0.25, 0.5, 1 and 2 s apart) before the error reaches fprintd.
+    - *Re-enumeration outside a suspend.* When the sensor resets itself (findings 15, 16) it
+      comes back at a new address, and fprintd kept the dead handle until restarted, which only
+      happened after a resume. A failed port reset is now reported as "device removed", and a
+      udev rule restarts fprintd whenever the reader appears (`vfs495-driver-replug.service`).
+    To see which one happened: `journalctl -b -u fprintd | grep -E "vfs495|capture failed|gone|suspend"`.
 
 ## Image quality (Phase 2, in progress)
 

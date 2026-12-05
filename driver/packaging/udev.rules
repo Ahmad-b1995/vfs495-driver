@@ -1,0 +1,5 @@
+# vfs495-driver: when the VFS495 reader (re)appears on the bus, have fprintd pick up the new
+# device (see vfs495-driver-replug.service). try-restart: nothing happens at boot, when
+# fprintd is not running yet. A port reset by the driver does not re-enumerate, so normal
+# setups do not trigger this.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="138a", ATTR{idProduct}=="003f", RUN+="/usr/bin/systemctl --no-block start vfs495-driver-replug.service"

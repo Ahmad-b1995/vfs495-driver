@@ -77,6 +77,9 @@ for t in suspend hibernate hybrid-sleep suspend-then-hibernate; do
 	install -d "$STAGE/usr/lib/systemd/system/$t.target.wants"
 	ln -s "../$UNIT" "$STAGE/usr/lib/systemd/system/$t.target.wants/$UNIT"
 done
+# fprintd restarted when the reader re-enumerates outside a suspend (a dead handle otherwise)
+install -D -m 0644 "$PKG/replug.service" "$STAGE/usr/lib/systemd/system/vfs495-driver-replug.service"
+install -D -m 0644 "$PKG/udev.rules" "$STAGE/usr/lib/udev/rules.d/70-vfs495-driver.rules"
 # configuration files survive removal of the package: the hook warns if an upgrade removed it
 source_dir "$PKG/apt-hook.sh" "$STAGE/etc/vfs495-driver/apt-hook.sh" 0755
 install -D -m 0644 "$PKG/apt-hook.conf" "$STAGE/etc/apt/apt.conf.d/80vfs495-driver"
