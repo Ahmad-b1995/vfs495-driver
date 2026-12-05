@@ -26,7 +26,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Dependencies
         run: |
@@ -65,7 +65,7 @@ jobs:
       # The package holds command data derived from HP's driver download (see README): keep
       # it as a short-lived artifact for testing.
       - name: Upload package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: vfs495-driver-${{ steps.deb.outputs.version }}-${{ github.sha }}
           path: |
@@ -78,7 +78,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.fuzz
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Dependencies
         run: |
           sudo apt-get update
