@@ -49,19 +49,26 @@ jobs:
           done
 
   # Build the Debian package the way users do (driver/packaging/build-deb.sh, which fetches HP's
-  # driver download for the command data), check its contents, and install and purge it on the
-  # runner so the maintainer scripts, systemd units and udev rule are exercised. The .deb holds
-  # data derived from HP's software, so it is not uploaded as an artifact.
+  # driver download for the command data) and check its contents, on 24.04 and 26.04. Where
+  # libfprint is new enough for the package (libfprint-2-tod1 >= 1.94.9: 26.04, not 24.04's
+  # 1.94.7), install and purge it too, so the maintainer scripts run. The .deb holds data
+  # derived from HP's software, so it is not uploaded as an artifact.
   deb:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['', 'ubuntu:26.04']
     runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
         run: |
-          sudo apt-get update
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config curl python3 dpkg-dev binutils file \
-            libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev fprintd libpam-fprintd
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config curl ca-certificates python3 dpkg-dev binutils file \
+            libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev fprintd libpam-fprintd systemd udev
       - name: Build package
         run: driver/packaging/build-deb.sh
       - name: Check package
@@ -89,20 +96,29 @@ jobs:
             /usr/bin/vfs495-check /usr/bin/vfs495-scores /usr/bin/vfs495-diag; do
             grep -q "\.$f\$" contents.txt || { echo "::error::$f missing from the package"; exit 1; }
           done
-          grep -q '/libfprint-tod-vfs495\.so$' contents.txt || { echo "::error::driver module missing"; exit 1; }
           mkdir pkg && dpkg-deb -x "$deb" pkg
           file pkg/usr/lib/*/libfprint-2/tod-1/libfprint-tod-vfs495.so | grep -q 'ELF 64-bit LSB shared object, x86-64'
           systemd-analyze verify pkg/usr/lib/systemd/system/vfs495-driver-*.service
           udevadm verify pkg/usr/lib/udev/rules.d/70-vfs495-driver.rules
           echo "deb=$deb" >> "$GITHUB_ENV"
+          need="$(dpkg-deb --field "$deb" Depends | grep -o 'libfprint-2-tod1 (>= [^)]*)' | sed 's/.*>= //;s/)//' | sort -V | tail -n1)"
+          have="$(dpkg-query -W -f '${Version}' libfprint-2-tod1)"
+          if dpkg --compare-versions "$have" ge "$need"; then
+            echo "installable=true" >> "$GITHUB_ENV"
+          else
+            echo "::notice::libfprint-2-tod1 $have < $need here: install test skipped"
+          fi
       - name: Install and purge
+        if: env.installable == 'true'
         run: |
           set -eu
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "./$deb"
+          SUDO=$(command -v sudo || true)
+          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "./$deb"
           dpkg -s vfs495-driver | grep -Fx 'Status: install ok installed'
           test -f /usr/lib/udev/rules.d/70-vfs495-driver.rules
-          systemctl cat vfs495-driver-replug.service >/dev/null
-          systemctl is-enabled vfs495-driver-resume.service || true
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y vfs495-driver
+          test -f /usr/lib/systemd/system/vfs495-driver-replug.service
+          test -L /usr/lib/systemd/system/suspend.target.wants/vfs495-driver-resume.service
+          $SUDO env DEBIAN_FRONTEND=noninteractive apt-get purge -y vfs495-driver
           ! dpkg -s vfs495-driver 2>/dev/null | grep -q 'Status: install ok installed'
           test ! -e /usr/lib/udev/rules.d/70-vfs495-driver.rules
+          test ! -e /var/lib/vfs495-driver
