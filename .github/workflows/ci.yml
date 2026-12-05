@@ -75,7 +75,8 @@ jobs:
           dpkg-deb --info "$deb"
           dpkg-deb --field "$deb" Package | grep -Fx vfs495-driver
           dpkg-deb --field "$deb" Architecture | grep -Fx amd64
-          version="$(meson introspect --projectinfo driver | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
+          version="$(sed -n "s/^  version: '\\([^']*\\)',\$/\\1/p" driver/meson.build)"
+          test -n "$version"
           dpkg-deb --field "$deb" Version | grep -Fx "$version"
           dpkg-deb --contents "$deb" | tee contents.txt
           for f in \
