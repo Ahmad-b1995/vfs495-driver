@@ -37,9 +37,7 @@
 #define VFS495_SWIPE_QUIET_START_MS  300
 #define VFS495_SWIPE_QUIET_MS        80
 #define VFS495_SWIPE_START_BYTES     (50 * 272)
-/* a swipe takes 1-2 s and its tail at most 0.8 s; past this the stream is cut off with a port
- * reset (vfs495.c, CAP_COLLECT) */
-#define VFS495_SWIPE_LIMIT_MS    4000
+#define VFS495_SWIPE_LIMIT_MS    10000
 
 /*
  * Swipe streams have no length header and may end on a 64-byte packet boundary with no
