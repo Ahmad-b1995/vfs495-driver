@@ -17,17 +17,19 @@ permissions:
 
 jobs:
   build-deb:
-    name: Build Debian package (amd64)
+    name: Build Debian package (amd64, Ubuntu 26.04)
+    # built on 26.04, where it installs (see ci.yml)
     runs-on: ubuntu-24.04
+    container: ubuntu:26.04
     steps:
       - name: Check out source
         uses: actions/checkout@v7
 
       - name: Install build and packaging dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential meson ninja-build pkg-config curl python3 \
+          apt-get update
+          env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config curl ca-certificates python3 \
             dpkg-dev binutils file \
             libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev \
             fprintd libpam-fprintd
@@ -38,7 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME#v}"
-          version="$(meson introspect --projectinfo driver | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          version="$(sed -n "s/^  version: '\\([^']*\\)',\$/\\1/p" driver/meson.build)"
           echo "Tag version: $tag"
           echo "Project version: $version"
           test "$tag" = "$version" || {
