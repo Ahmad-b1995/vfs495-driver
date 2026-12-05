@@ -47,3 +47,61 @@ jobs:
             ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 build-fuzz/fuzz-$t corpus-$t \
               -max_total_time=60 -max_len=$max_len -timeout=20 -print_final_stats=1
           done
+
+  # Build the Debian package the way users do (driver/packaging/build-deb.sh, which fetches HP's
+  # driver download for the command data), check its contents, and install and purge it on the
+  # runner so the maintainer scripts, systemd units and udev rule are exercised. The .deb holds
+  # data derived from HP's software, so it is not uploaded as an artifact.
+  deb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config curl python3 dpkg-dev binutils file \
+            libfprint-2-tod-dev libgusb-dev libssl-dev libglib2.0-dev fprintd libpam-fprintd
+      - name: Build package
+        run: driver/packaging/build-deb.sh
+      - name: Check package
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(build/deb/vfs495-driver_*_amd64.deb)
+          test "${#debs[@]}" -eq 1 || { echo "::error::expected one .deb, found ${#debs[@]}"; exit 1; }
+          deb="${debs[0]}"
+          dpkg-deb --info "$deb"
+          dpkg-deb --field "$deb" Package | grep -Fx vfs495-driver
+          dpkg-deb --field "$deb" Architecture | grep -Fx amd64
+          version="$(meson introspect --projectinfo driver | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
+          dpkg-deb --field "$deb" Version | grep -Fx "$version"
+          dpkg-deb --contents "$deb" | tee contents.txt
+          for f in \
+            /usr/lib/vfs495-driver/commands.bin \
+            /usr/lib/systemd/system/vfs495-driver-resume.service \
+            /usr/lib/systemd/system/vfs495-driver-replug.service \
+            /usr/lib/systemd/system/fprintd.service.d/vfs495-driver.conf \
+            /usr/lib/udev/rules.d/70-vfs495-driver.rules \
+            /usr/share/pam-configs/vfs495-driver \
+            /usr/bin/vfs495-check /usr/bin/vfs495-scores /usr/bin/vfs495-diag; do
+            grep -q "\.$f\$" contents.txt || { echo "::error::$f missing from the package"; exit 1; }
+          done
+          grep -q '/libfprint-tod-vfs495\.so$' contents.txt || { echo "::error::driver module missing"; exit 1; }
+          mkdir pkg && dpkg-deb -x "$deb" pkg
+          file pkg/usr/lib/*/libfprint-2/tod-1/libfprint-tod-vfs495.so | grep -q 'ELF 64-bit LSB shared object, x86-64'
+          systemd-analyze verify pkg/usr/lib/systemd/system/vfs495-driver-*.service
+          udevadm verify pkg/usr/lib/udev/rules.d/70-vfs495-driver.rules
+          echo "deb=$deb" >> "$GITHUB_ENV"
+      - name: Install and purge
+        run: |
+          set -eu
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "./$deb"
+          dpkg -s vfs495-driver | grep -Fx 'Status: install ok installed'
+          test -f /usr/lib/udev/rules.d/70-vfs495-driver.rules
+          systemctl cat vfs495-driver-replug.service >/dev/null
+          systemctl is-enabled vfs495-driver-resume.service || true
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y vfs495-driver
+          ! dpkg -s vfs495-driver 2>/dev/null | grep -q 'Status: install ok installed'
+          test ! -e /usr/lib/udev/rules.d/70-vfs495-driver.rules
