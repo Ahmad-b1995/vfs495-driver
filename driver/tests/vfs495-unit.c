@@ -492,6 +492,36 @@ test_finger_off_not_reported (void)
       g_assert_false (vfs495_finger_off_push (&off, flat + (gsize) i * VFS495_LINE_WIDTH));
     g_rand_free (rand);
   }
+
+  {
+    /* Some readers have a strong fixed column pattern: no-finger energy is high enough that
+     * the finger is not twice as energetic, although the drop after removal is clear. */
+    g_autofree guint8 *pattern = g_malloc (3000 * VFS495_LINE_WIDTH);
+    Vfs495FingerOff off;
+    int stopped = -1;
+
+    for (int r = 0; r < 3000; r++)
+      for (int c = 0; c < VFS495_LINE_WIDTH; c++)
+        {
+          int value = 100 + (c * 37) % 31 - 15;
+          if (r < 1800 && c < VFS495_MAIN_WIDTH)
+            value += (c & 1) ? 12 : -12;
+          pattern[(gsize) r * VFS495_LINE_WIDTH + c] = (guint8) value;
+        }
+
+    vfs495_finger_off_init (&off);
+    for (int r = 0; r < 3000; r++)
+      if (vfs495_finger_off_push (&off, pattern + (gsize) r * VFS495_LINE_WIDTH))
+        {
+          stopped = r + 1;
+          break;
+        }
+
+    g_assert_cmpint (stopped, >, 0);
+    g_assert_cmpint (off.off_at, >=, 1795);
+    g_assert_cmpint (off.off_at, <=, 1816);
+    g_assert_cmpint (stopped - off.off_at, >=, VFS495_OFF_MIN_TAIL);
+  }
 }
 
 /* ---- command file -------------------------------------------------------------------------- */
